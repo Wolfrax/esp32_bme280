@@ -59,6 +59,7 @@ venv/
 
 # Language servers
 .clangd/
+.cache/
 .ccls-cache/
 compile_commands.json
 
