@@ -93,3 +93,5 @@ __pycache__/
 .env
 
 server/data/
+
+server/firmware/

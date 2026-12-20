@@ -18,6 +18,8 @@ idf_component_register(
         lwip
         esp_driver_gpio
         esp_timer
+        esp_https_ota
+        app_update
         esp-tls
         mbedtls
 )

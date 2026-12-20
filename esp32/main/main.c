@@ -24,6 +24,9 @@
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
 #include "esp_system.h"
+#include "esp_app_desc.h"
+#include "esp_ota_ops.h"
+#include "esp_https_ota.h"
 
 #define DEV_MODE 0 // If set to 1, the device will not go to deep sleep and will print logs to the console for debugging.
 #define SIMULATE_SENSOR 0 // If set to 1, the device will simulate sensor readings instead of reading from the actual sensor, for testing without hardware.
@@ -44,6 +47,22 @@ RTC_DATA_ATTR static int32_t prev_http_ms = -1;
 RTC_DATA_ATTR static int32_t prev_http_status = -1;
 RTC_DATA_ATTR static int32_t wifi_fail_count = 0;   // wake cycles that gave up on WiFi since power-on
 
+/* ---------------- OTA ----------------
+ * Pull-based: the server answers each POST with {"ota": {"path", "sha"}} when it holds an
+ * image for this node whose ELF sha differs from ours. We then download it with
+ * esp_https_ota and restart. The new image stays PENDING_VERIFY until its first successful
+ * POST; if it never gets there, the next boot (deep-sleep wake included) rolls back.
+ */
+#define OTA_MAX_ATTEMPTS     3     // per offered image (sha), to protect the battery
+#define OTA_MIN_BATT_PCT     20.0f // skip OTA below this state of charge
+
+RTC_DATA_ATTR static char ota_last_sha[20] = "";
+RTC_DATA_ATTR static int32_t ota_attempts = 0;
+
+static char ota_path[128] = "";
+static char ota_sha[20] = "";
+static char fw_sha[17] = "";
+
 #define LOG_LINES      16
 #define LOG_LINE_LEN   128
 
@@ -63,6 +82,7 @@ typedef struct {
 
 typedef struct {
     const char *reset_reason;
+    const char *fw_part;         // running app partition label
     int32_t wifi_ms;             // wifi_start_sta() -> got IP
     wifi_diag_t wifi;
 } diag_t;
@@ -203,6 +223,9 @@ char *make_post_json(void)
 
     cJSON *d = cJSON_CreateObject();
     cJSON_AddStringToObject(d, "reset_reason", diag.reset_reason);
+    cJSON_AddStringToObject(d, "fw_version", esp_app_get_description()->version);
+    cJSON_AddStringToObject(d, "fw_sha", fw_sha);
+    cJSON_AddStringToObject(d, "fw_part", diag.fw_part);
     cJSON_AddNumberToObject(d, "wifi_ms", diag.wifi_ms);
     if (diag.wifi.ap_ok) {
         cJSON_AddNumberToObject(d, "rssi", diag.wifi.rssi);
@@ -239,9 +262,60 @@ char *make_post_json(void)
     return json;
 }
 
+typedef struct {
+    char buf[512];
+    int len;
+} resp_buf_t;
+
+static esp_err_t http_event_handler(esp_http_client_event_t *evt)
+{
+    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->user_data != NULL) {
+        resp_buf_t *r = (resp_buf_t *) evt->user_data;
+        int room = (int)sizeof(r->buf) - 1 - r->len;
+        int n = evt->data_len < room ? evt->data_len : room;
+        if (n > 0) {
+            memcpy(r->buf + r->len, evt->data, n);
+            r->len += n;
+            r->buf[r->len] = '\0';
+        }
+    }
+    return ESP_OK;
+}
+
+static void parse_server_response(const char *body)
+{
+    cJSON *root = cJSON_Parse(body);
+    if (root == NULL) {
+        return;
+    }
+    cJSON *ota = cJSON_GetObjectItem(root, "ota");
+    if (cJSON_IsObject(ota)) {
+        cJSON *path = cJSON_GetObjectItem(ota, "path");
+        cJSON *sha = cJSON_GetObjectItem(ota, "sha");
+        if (cJSON_IsString(path) && cJSON_IsString(sha) && path->valuestring[0] == '/') {
+            strlcpy(ota_path, path->valuestring, sizeof(ota_path));
+            strlcpy(ota_sha, sha->valuestring, sizeof(ota_sha));
+        }
+    }
+    cJSON_Delete(root);
+}
+
+static void confirm_running_image(void)
+{
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+        state == ESP_OTA_IMG_PENDING_VERIFY) {
+        esp_ota_mark_app_valid_cancel_rollback();
+        add_log("OTA image %s confirmed valid", fw_sha);
+    }
+}
+
 static void send_to_server(void)
 {   
     char *post_data = make_post_json();
+    static resp_buf_t resp;
+    resp.len = 0;
+    resp.buf[0] = '\0';
 
     if (post_data != NULL) {
         esp_http_client_config_t config = {
@@ -250,6 +324,8 @@ static void send_to_server(void)
             .timeout_ms = 10000,
             .keep_alive_enable = false,
             .crt_bundle_attach = esp_crt_bundle_attach,
+            .event_handler = http_event_handler,
+            .user_data = &resp,
         };
 
         esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -270,6 +346,10 @@ static void send_to_server(void)
             add_log("HTTP POST Status = %d, content_length = %" PRId64,
                     esp_http_client_get_status_code(client),
                     esp_http_client_get_content_length(client));
+            if (prev_http_status == 200) {
+                confirm_running_image();
+                parse_server_response(resp.buf);
+            }
         } else {
             add_log("HTTP POST request failed: %s", esp_err_to_name(err));
         }
@@ -345,6 +425,53 @@ static void post_sample(void)
     send_to_server();
 }
 
+static void maybe_ota(void)
+{
+    if (ota_path[0] == '\0') {
+        return;
+    }
+
+    if (strcmp(ota_sha, ota_last_sha) != 0) {
+        strlcpy(ota_last_sha, ota_sha, sizeof(ota_last_sha));
+        ota_attempts = 0;
+    }
+    if (ota_attempts >= OTA_MAX_ATTEMPTS) {
+        add_log("OTA %s skipped: %d attempts failed", ota_sha, (int)ota_attempts);
+        return;
+    }
+    if (latest_sample.batt_ok && latest_sample.batt_pct < OTA_MIN_BATT_PCT) {
+        add_log("OTA %s skipped: battery %.1f%%", ota_sha, latest_sample.batt_pct);
+        return;
+    }
+    ota_attempts++;
+
+    char url[192];
+    snprintf(url, sizeof(url), "%s%s", SERVER_URL, ota_path);
+    add_log("OTA %s -> %s (try %d)", fw_sha, ota_sha, (int)ota_attempts);
+
+    esp_http_client_config_t http_cfg = {
+        .url = url,
+        .timeout_ms = 15000,
+        .keep_alive_enable = true,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    esp_https_ota_config_t ota_cfg = {
+        .http_config = &http_cfg,
+    };
+
+    int64_t t0 = esp_timer_get_time();
+    esp_err_t err = esp_https_ota(&ota_cfg);
+    int ms = (int)((esp_timer_get_time() - t0) / 1000);
+
+    if (err == ESP_OK) {
+        add_log("OTA done in %d ms, restarting", ms);
+        esp_wifi_disconnect();
+        esp_wifi_stop();
+        esp_restart();
+    }
+    add_log("OTA failed after %d ms: %s", ms, esp_err_to_name(err));
+}
+
 /* ---------------- TIME ---------------- */
 
 static void obtain_time(void)
@@ -379,6 +506,8 @@ void app_main(void)
 {
     boot_count++;
     diag.reset_reason = reset_reason_str(esp_reset_reason());
+    diag.fw_part = esp_ota_get_running_partition()->label;
+    esp_app_get_elf_sha256(fw_sha, sizeof(fw_sha));
 
     ESP_ERROR_CHECK(nvs_flash_init());
 
@@ -433,6 +562,7 @@ void app_main(void)
     sensors_shutdown();
 
     post_sample();
+    maybe_ota();
 
     vTaskDelay(pdMS_TO_TICKS(500));
 

@@ -1,14 +1,17 @@
-from flask import Blueprint, render_template, request, jsonify
+from flask import Blueprint, render_template, request, jsonify, send_from_directory, abort
 from collections import deque
 from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
 import threading
+import struct
 import paho.mqtt.publish as mqtt_pub
 
 
 DATA_DIR = "data"
+
+FIRMWARE_DIR = os.path.abspath(os.environ.get("FIRMWARE_DIR", "firmware"))
 
 MQTT_HOST = os.environ.get("MQTT_HOST", "localhost")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
@@ -55,6 +58,8 @@ def _diag_sensors(sample, diag):
     add("awake_time", diag.get("prev_awake_ms"), "Awake Time", unit="ms", device_class="duration")
     add("http_time", diag.get("prev_http_ms"), "HTTP Post Time", unit="ms", device_class="duration")
     add("reset_reason", diag.get("reset_reason"), "Reset Reason", icon="mdi:restart", numeric=False)
+    add("fw_version", diag.get("fw_version"), "Firmware Version", icon="mdi:chip", numeric=False)
+    add("fw_partition", diag.get("fw_part"), "Firmware Partition", icon="mdi:memory", numeric=False)
     add("wifi_bssid", diag.get("bssid"), "WiFi BSSID", icon="mdi:access-point", numeric=False)
     return out
 
@@ -140,6 +145,50 @@ def _mqtt_publish(node_id, node, temp, humidity, pressure, batt_v=None, batt_pct
     })
 
     mqtt_pub.multiple(messages, hostname=MQTT_HOST, port=MQTT_PORT)
+
+
+# ---------------- OTA ----------------
+# Images live in FIRMWARE_DIR/<node_id>.bin (one per node: LOCATION_STR is compiled in).
+# The node reports the first 16 hex chars of its app ELF sha256; the same value is read
+# from the image's esp_app_desc_t, so publishing a new .bin is all it takes to roll out.
+_APP_DESC_OFFSET = 0x20          # image header (0x18) + first segment header (0x8)
+_APP_DESC_MAGIC = 0xABCD5432
+_fw_cache = {}
+
+
+def firmware_info(node_id):
+    """(sha16, version) of the published image for node_id, or None."""
+    path = os.path.join(FIRMWARE_DIR, f"{node_id}.bin")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    cached = _fw_cache.get(node_id)
+    if cached and cached[0] == key:
+        return cached[1]
+    with open(path, "rb") as f:
+        head = f.read(_APP_DESC_OFFSET + 0xB0)
+    desc = head[_APP_DESC_OFFSET:]
+    if len(desc) < 0xB0 or struct.unpack_from("<I", desc, 0)[0] != _APP_DESC_MAGIC:
+        print(f"Firmware {path}: no app descriptor, ignored")
+        info = None
+    else:
+        version = desc[16:48].split(b"\0")[0].decode(errors="replace")
+        info = (desc[0x90:0xB0].hex()[:16], version)
+    _fw_cache[node_id] = (key, info)
+    return info
+
+
+def ota_offer(node_id, diag):
+    running = diag.get("fw_sha")
+    if not running:
+        return None             # firmware without OTA support
+    info = firmware_info(node_id)
+    if info is None or info[0] == running:
+        return None
+    print(f"OTA offer to {node_id}: {running} -> {info[0]} ({info[1]})")
+    return {"path": f"/firmware/{node_id}.bin", "sha": info[0], "version": info[1]}
 
 
 def safe_id(value):
@@ -388,15 +437,26 @@ def post_data():
         except Exception as mqtt_err:
             print(f"MQTT publish failed for {node_id}: {mqtt_err}")
 
-        return jsonify({
+        response = {
             "status": "ok",
             "node_id": node_id,
             "samples": len(store),
-        })
+        }
+        offer = ota_offer(node_id, diag)
+        if offer:
+            response["ota"] = offer
+        return jsonify(response)
 
     except Exception as err:
         print(f"POST /esp32_bme280 failed: {err}")
         return jsonify({"status": "error", "message": str(err)}), 400
+
+@bp.route("/firmware/<node_id>.bin", methods=["GET"])
+def firmware(node_id):
+    if safe_id(node_id) != node_id:
+        abort(404)
+    return send_from_directory(FIRMWARE_DIR, f"{node_id}.bin", mimetype="application/octet-stream")
+
 
 @bp.route("/nodes", methods=["GET"])
 def list_nodes():
