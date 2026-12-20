@@ -149,7 +149,7 @@ def _mqtt_publish(node_id, node, temp, humidity, pressure, batt_v=None, batt_pct
 
 # ---------------- OTA ----------------
 # Images live in FIRMWARE_DIR/<node_id>.bin (one per node: LOCATION_STR is compiled in).
-# The node reports the first 16 hex chars of its app ELF sha256; the same value is read
+# The node reports a prefix of its app ELF sha256 (9+ hex chars); the same value is read
 # from the image's esp_app_desc_t, so publishing a new .bin is all it takes to roll out.
 _APP_DESC_OFFSET = 0x20          # image header (0x18) + first segment header (0x8)
 _APP_DESC_MAGIC = 0xABCD5432
@@ -181,11 +181,14 @@ def firmware_info(node_id):
 
 
 def ota_offer(node_id, diag):
-    running = diag.get("fw_sha")
-    if not running:
+    running = (diag.get("fw_sha") or "").lower()
+    if len(running) < 8:
         return None             # firmware without OTA support
     info = firmware_info(node_id)
-    if info is None or info[0] == running:
+    # The node reports only CONFIG_APP_RETRIEVE_LEN_ELF_SHA hex chars (default 9), so
+    # compare on the shorter of the two.
+    n = min(len(running), len(info[0])) if info else 0
+    if info is None or info[0][:n] == running[:n]:
         return None
     print(f"OTA offer to {node_id}: {running} -> {info[0]} ({info[1]})")
     return {"path": f"/firmware/{node_id}.bin", "sha": info[0], "version": info[1]}
