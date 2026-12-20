@@ -24,6 +24,8 @@
 #include "esp_wifi.h"
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
+#include "esp_rom_crc.h"
+#include <stddef.h>
 #include "esp_system.h"
 #include "esp_app_desc.h"
 #include "esp_ota_ops.h"
@@ -38,16 +40,56 @@
 
 #define SLEEP_INTERVAL (10*60*1000*1000) // 10 minutes = 10 * 60 * 1000 * 1000 microseconds
 
-RTC_DATA_ATTR static char starttime_str[64] = "UNKNOWN";
-RTC_DATA_ATTR static int boot_count = 0;
 RTC_DATA_ATTR static bool time_synced = false; // reset with RTC_DATA on any non-deep-sleep reset
 
-// Diagnostics carried across deep sleep (reset on power-on): the previous cycle's
-// awake time and HTTP result can only be known after its payload was sent.
-RTC_DATA_ATTR static int32_t prev_awake_ms = -1;
-RTC_DATA_ATTR static int32_t prev_http_ms = -1;
-RTC_DATA_ATTR static int32_t prev_http_status = -1;
-RTC_DATA_ATTR static int32_t wifi_fail_count = 0;   // wake cycles that gave up on WiFi since power-on
+/* ---------------- PERSISTENT COUNTERS ----------------
+ * RTC_DATA_ATTR only survives deep-sleep wakes: ESP-IDF re-initialises it on every
+ * other reset (brownout, BUT1/EN, USB, esp_restart after OTA, panic/watchdog), which
+ * is why plugging in a power bank (supply dip -> brownout) used to zero boot_count.
+ * RTC_NOINIT memory is left alone on those resets; a magic + CRC tells real data from
+ * the garbage found after a true power loss, which is the only time we start over.
+ */
+#define PERSIST_MAGIC 0xB0071E55u
+
+typedef struct {
+    uint32_t magic;
+    int32_t boot_count;
+    int32_t wifi_fail_count;     // wake cycles that gave up on WiFi
+    int32_t prev_awake_ms;       // previous cycle; only known after its payload was sent
+    int32_t prev_http_ms;
+    int32_t prev_http_status;
+    char starttime_str[64];      // local time of the first NTP sync since counting started
+    uint32_t crc;                // over everything above
+} persist_t;
+
+RTC_NOINIT_ATTR static persist_t P;
+
+static uint32_t persist_crc(void)
+{
+    return esp_rom_crc32_le(0, (const uint8_t *)&P, offsetof(persist_t, crc));
+}
+
+static void persist_commit(void)
+{
+    P.magic = PERSIST_MAGIC;
+    P.crc = persist_crc();
+}
+
+// Returns true if the counters were kept, false if they were (re)initialised.
+static bool persist_load(esp_reset_reason_t reason)
+{
+    if (reason != ESP_RST_POWERON && P.magic == PERSIST_MAGIC && P.crc == persist_crc()) {
+        P.starttime_str[sizeof(P.starttime_str) - 1] = '\0';
+        return true;
+    }
+    memset(&P, 0, sizeof(P));
+    P.prev_awake_ms = -1;
+    P.prev_http_ms = -1;
+    P.prev_http_status = -1;
+    strcpy(P.starttime_str, "UNKNOWN");
+    persist_commit();
+    return false;
+}
 
 /* ---------------- OTA ----------------
  * Pull-based: the server answers each POST with {"ota": {"path", "sha"}} when it holds an
@@ -185,7 +227,8 @@ static void go_to_deep_sleep(void)
     sensor_prepare_deep_sleep();
 #endif
 
-    prev_awake_ms = (int32_t)(esp_timer_get_time() / 1000);
+    P.prev_awake_ms = (int32_t)(esp_timer_get_time() / 1000);
+    persist_commit();
 
     esp_sleep_enable_timer_wakeup(SLEEP_INTERVAL);
     add_log("Entering deep sleep for %" PRIu64 " us", (uint64_t)SLEEP_INTERVAL);
@@ -220,9 +263,9 @@ char *make_post_json(void)
     cJSON_AddStringToObject(node, "name", hostname);
     cJSON_AddStringToObject(node, "ip", ip_str);
     cJSON_AddStringToObject(node, "ssid", current_ssid);
-    cJSON_AddStringToObject(node, "starttime", starttime_str);
+    cJSON_AddStringToObject(node, "starttime", P.starttime_str);
     cJSON_AddStringToObject(node, "mac", macstr);
-    cJSON_AddNumberToObject(node, "boot_count", boot_count);
+    cJSON_AddNumberToObject(node, "boot_count", P.boot_count);
     cJSON_AddStringToObject(node, "location", LOCATION_STR);
     cJSON_AddNumberToObject(node, "sample_interval_us", SLEEP_INTERVAL);
     cJSON_AddItemToObject(root, "node", node);
@@ -240,10 +283,10 @@ char *make_post_json(void)
     }
     cJSON_AddNumberToObject(d, "wifi_disconnects", diag.wifi.disconnects);
     cJSON_AddNumberToObject(d, "wifi_last_reason", diag.wifi.last_disc_reason);
-    cJSON_AddNumberToObject(d, "wifi_fail_count", wifi_fail_count);
-    if (prev_awake_ms >= 0)    cJSON_AddNumberToObject(d, "prev_awake_ms", prev_awake_ms);
-    if (prev_http_ms >= 0)     cJSON_AddNumberToObject(d, "prev_http_ms", prev_http_ms);
-    if (prev_http_status >= 0) cJSON_AddNumberToObject(d, "prev_http_status", prev_http_status);
+    cJSON_AddNumberToObject(d, "wifi_fail_count", P.wifi_fail_count);
+    if (P.prev_awake_ms >= 0)    cJSON_AddNumberToObject(d, "prev_awake_ms", P.prev_awake_ms);
+    if (P.prev_http_ms >= 0)     cJSON_AddNumberToObject(d, "prev_http_ms", P.prev_http_ms);
+    if (P.prev_http_status >= 0) cJSON_AddNumberToObject(d, "prev_http_status", P.prev_http_status);
     cJSON_AddItemToObject(root, "diag", d);
 
     cJSON *logs = cJSON_CreateArray();
@@ -345,14 +388,15 @@ static void send_to_server(void)
         esp_http_client_set_post_field(client, post_data, strlen(post_data));
         int64_t t_http = esp_timer_get_time();
         esp_err_t err = esp_http_client_perform(client);
-        prev_http_ms = (int32_t)((esp_timer_get_time() - t_http) / 1000);
-        prev_http_status = (err == ESP_OK) ? esp_http_client_get_status_code(client) : 0;
+        P.prev_http_ms = (int32_t)((esp_timer_get_time() - t_http) / 1000);
+        P.prev_http_status = (err == ESP_OK) ? esp_http_client_get_status_code(client) : 0;
+        persist_commit();
 
         if (err == ESP_OK) {
             add_log("HTTP POST Status = %d, content_length = %" PRId64,
                     esp_http_client_get_status_code(client),
                     esp_http_client_get_content_length(client));
-            if (prev_http_status == 200) {
+            if (P.prev_http_status == 200) {
                 confirm_running_image();
                 parse_server_response(resp.buf);
             }
@@ -532,9 +576,10 @@ static bool obtain_time(int *elapsed_ms)
     time(&now);
     localtime_r(&now, &timeinfo);
 
-    if (synced && strcmp(starttime_str, "UNKNOWN") == 0) {
-        // Only set starttime_str on the first synced boot after power-on, not on every wakeup
-        strftime(starttime_str, sizeof(starttime_str), "%Y-%m-%d %H:%M:%S", &timeinfo);
+    if (synced && strcmp(P.starttime_str, "UNKNOWN") == 0) {
+        // Only set P.starttime_str on the first synced boot after power-on, not on every wakeup
+        strftime(P.starttime_str, sizeof(P.starttime_str), "%Y-%m-%d %H:%M:%S", &timeinfo);
+        persist_commit();
     }
     return synced;
 }
@@ -543,8 +588,15 @@ static bool obtain_time(int *elapsed_ms)
 
 void app_main(void)
 {
-    boot_count++;
-    diag.reset_reason = reset_reason_str(esp_reset_reason());
+    esp_reset_reason_t reset_reason = esp_reset_reason();
+    bool counters_kept = persist_load(reset_reason);
+    P.boot_count++;
+    persist_commit();
+    diag.reset_reason = reset_reason_str(reset_reason);
+    if (reset_reason != ESP_RST_DEEPSLEEP) {
+        add_log("Reset (%s): counters %s, boot %d", diag.reset_reason,
+                counters_kept ? "kept" : "restarted", (int)P.boot_count);
+    }
     diag.fw_part = esp_ota_get_running_partition()->label;
     esp_app_get_elf_sha256(fw_sha, sizeof(fw_sha));
 
@@ -580,7 +632,8 @@ void app_main(void)
     wifi_get_diag(&diag.wifi);
 
     if (wifi_err != ESP_OK) {
-        wifi_fail_count++;
+        P.wifi_fail_count++;
+        persist_commit();
         add_log("WiFi/IP timeout (disconnects %d, reason %d)",
                 diag.wifi.disconnects, diag.wifi.last_disc_reason);
         go_to_deep_sleep();
@@ -588,7 +641,7 @@ void app_main(void)
 
     // NTP on the first boot after any non-deep-sleep reset, then every 24 wakes (~4 h).
     // Retried on the next wake if it times out, instead of waiting another 24 boots.
-    if ((boot_count % 24) == 1 || !time_synced) {
+    if ((P.boot_count % 24) == 1 || !time_synced) {
         int ntp_ms = 0;
         time_synced = obtain_time(&ntp_ms);
         if (time_synced) {
@@ -599,7 +652,7 @@ void app_main(void)
     }
   
     add_log("%s ready (boot: %d, %s) wifi %dms rssi %d ch %d",
-            hostname, boot_count, diag.reset_reason, (int)diag.wifi_ms,
+            hostname, P.boot_count, diag.reset_reason, (int)diag.wifi_ms,
             diag.wifi.rssi, diag.wifi.channel);
 
     read_battery_loaded();
