@@ -245,6 +245,7 @@ static esp_err_t bme280_read_values(float *temp_c, float *press_hpa, float *hum_
 
 void sensor_power_on(void)
 {
+    gpio_hold_dis(SENSOR_PWR); // released from the deep-sleep hold set in sensor_prepare_deep_sleep()
     gpio_set_direction(SENSOR_PWR, GPIO_MODE_OUTPUT);
     gpio_set_level(SENSOR_PWR, 1);
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -259,6 +260,27 @@ void sensor_power_off(void)
     gpio_set_level(GPIO_NUM_7, 0);
 
     gpio_set_level(SENSOR_PWR, 0);
+}
+
+void sensor_prepare_deep_sleep(void)
+{
+    // I2C lines: high impedance, no pulls. Driving them low (as sensor_power_off does)
+    // would sink current through the breakout pull-ups if the Qwiic chain is on an
+    // always-on 3.3V rail; floating high-Z is safe whichever rail the sensors are on.
+    gpio_config_t io = {
+        .pin_bit_mask = (1ULL << I2C_SDA_PIN) | (1ULL << I2C_SCL_PIN),
+        .mode = GPIO_MODE_DISABLE,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+
+    // Sensor power switch: hold it low through deep sleep instead of leaving it floating.
+    gpio_set_direction(SENSOR_PWR, GPIO_MODE_OUTPUT);
+    gpio_set_level(SENSOR_PWR, 0);
+    gpio_hold_en(SENSOR_PWR);
+    gpio_deep_sleep_hold_en();
 }
 
 esp_err_t i2c_reader_init(void)

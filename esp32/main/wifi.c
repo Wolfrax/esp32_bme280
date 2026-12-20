@@ -3,6 +3,7 @@
 #include <ctype.h>
 
 #include "globals.h"
+#include "wifi.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -24,6 +25,10 @@ char macstr[MAC_STR_LEN] = {0};
 #define WIFI_CONNECTED_BIT BIT0
 
 static EventGroupHandle_t wifi_event_group;
+
+// Connection diagnostics for the current wake cycle
+static int s_disconnects = 0;
+static int s_last_disc_reason = 0;
 
 
 esp_err_t wifi_credentials_save(const char *ssid, const char *password)
@@ -94,6 +99,10 @@ static void wifi_event_handler(void *arg,
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
+
+        wifi_event_sta_disconnected_t *disc = (wifi_event_sta_disconnected_t *) event_data;
+        s_disconnects++;
+        s_last_disc_reason = disc->reason;
 
         ESP_LOGW(TAG, "WiFi disconnected, retrying...");
         esp_wifi_connect();
@@ -181,4 +190,20 @@ void wifi_start_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
     ESP_LOGI(TAG, "Connecting to WiFi SSID: %s", ssid);
+}
+
+void wifi_get_diag(wifi_diag_t *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->disconnects = s_disconnects;
+    d->last_disc_reason = s_last_disc_reason;
+
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        d->ap_ok = true;
+        d->rssi = ap.rssi;
+        d->channel = ap.primary;
+        snprintf(d->bssid, sizeof(d->bssid), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5]);
+    }
 }

@@ -14,7 +14,53 @@ MQTT_HOST = os.environ.get("MQTT_HOST", "localhost")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 
 
-def _mqtt_publish(node_id, node, temp, humidity, pressure, batt_v=None, batt_pct=None):
+# Optional per-sample numeric fields, stored in the 7-day window when present.
+# batt_*: from the sample; the rest are copied from the payload's "diag" object.
+OPTIONAL_SAMPLE_FIELDS = ("batt_v", "batt_pct", "batt_v_idle", "batt_crate")
+OPTIONAL_DIAG_FIELDS = ("rssi", "wifi_ms", "wifi_disconnects", "prev_awake_ms", "prev_http_ms")
+OPTIONAL_FIELDS = OPTIONAL_SAMPLE_FIELDS + OPTIONAL_DIAG_FIELDS
+
+
+def _diag_sensors(sample, diag):
+    """Diagnostic HA sensors (definition, value) for whatever the node reported."""
+    out = []
+
+    def add(key, value, name, unit=None, device_class=None, icon=None, numeric=True, ndigits=None):
+        if value is None:
+            return
+        s = {"metric": key, "name": name, "key": key, "entity_category": "diagnostic"}
+        if numeric:
+            s["state_class"] = "measurement"
+            value = round(float(value), ndigits) if ndigits is not None else int(value)
+        if unit:
+            s["unit"] = unit
+        if device_class:
+            s["device_class"] = device_class
+        if icon:
+            s["icon"] = icon
+        out.append((s, value))
+
+    sag = None
+    if sample.get("batt_v_idle") is not None and sample.get("batt_v") is not None:
+        sag = (float(sample["batt_v_idle"]) - float(sample["batt_v"])) * 1000.0
+
+    add("battery_rate", sample.get("batt_crate"), "Battery Rate", unit="%/h", icon="mdi:battery-arrow-down", ndigits=2)
+    add("battery_voltage_idle", sample.get("batt_v_idle"), "Battery Voltage Idle", unit="V", device_class="voltage", ndigits=3)
+    add("battery_sag", sag, "Battery Sag", unit="mV", icon="mdi:battery-alert-variant-outline", ndigits=0)
+    add("wifi_rssi", diag.get("rssi"), "WiFi RSSI", unit="dBm", device_class="signal_strength")
+    add("wifi_channel", diag.get("channel"), "WiFi Channel", icon="mdi:wifi")
+    add("wifi_connect_time", diag.get("wifi_ms"), "WiFi Connect Time", unit="ms", device_class="duration")
+    add("wifi_disconnects", diag.get("wifi_disconnects"), "WiFi Retries", icon="mdi:wifi-alert")
+    add("wifi_fail_count", diag.get("wifi_fail_count"), "WiFi Failed Wakes", icon="mdi:wifi-off")
+    add("awake_time", diag.get("prev_awake_ms"), "Awake Time", unit="ms", device_class="duration")
+    add("http_time", diag.get("prev_http_ms"), "HTTP Post Time", unit="ms", device_class="duration")
+    add("reset_reason", diag.get("reset_reason"), "Reset Reason", icon="mdi:restart", numeric=False)
+    add("wifi_bssid", diag.get("bssid"), "WiFi BSSID", icon="mdi:access-point", numeric=False)
+    return out
+
+
+def _mqtt_publish(node_id, node, temp, humidity, pressure, batt_v=None, batt_pct=None,
+                  sample=None, diag=None):
     node_name = node.get("name", node_id)
     location = node.get("location", "")
     device_name = f"{node_name} {location}".strip()
@@ -28,9 +74,9 @@ def _mqtt_publish(node_id, node, temp, humidity, pressure, batt_v=None, batt_pct
     }
 
     sensors = [
-        {"metric": "temperature", "name": "Temperature", "device_class": "temperature",           "unit": "°C",  "key": "temperature"},
-        {"metric": "humidity",    "name": "Humidity",    "device_class": "humidity",              "unit": "%",   "key": "humidity"},
-        {"metric": "pressure",    "name": "Pressure",    "device_class": "atmospheric_pressure",  "unit": "hPa", "key": "pressure"},
+        {"metric": "temperature", "name": "Temperature", "device_class": "temperature",           "unit": "°C",  "key": "temperature", "state_class": "measurement"},
+        {"metric": "humidity",    "name": "Humidity",    "device_class": "humidity",              "unit": "%",   "key": "humidity",    "state_class": "measurement"},
+        {"metric": "pressure",    "name": "Pressure",    "device_class": "atmospheric_pressure",  "unit": "hPa", "key": "pressure",    "state_class": "measurement"},
     ]
 
     state = {
@@ -40,11 +86,11 @@ def _mqtt_publish(node_id, node, temp, humidity, pressure, batt_v=None, batt_pct
     }
 
     if batt_pct is not None:
-        sensors.append({"metric": "battery",         "name": "Battery",         "device_class": "battery",  "unit": "%", "key": "battery"})
+        sensors.append({"metric": "battery",         "name": "Battery",         "device_class": "battery",  "unit": "%", "key": "battery", "state_class": "measurement"})
         state["battery"] = round(batt_pct, 2)
 
     if batt_v is not None:
-        sensors.append({"metric": "battery_voltage", "name": "Battery Voltage", "device_class": "voltage",  "unit": "V", "key": "battery_voltage"})
+        sensors.append({"metric": "battery_voltage", "name": "Battery Voltage", "device_class": "voltage",  "unit": "V", "key": "battery_voltage", "state_class": "measurement"})
         state["battery_voltage"] = round(batt_v, 3)
 
     boot_count = node.get("boot_count")
@@ -55,6 +101,10 @@ def _mqtt_publish(node_id, node, temp, humidity, pressure, batt_v=None, batt_pct
             "entity_category": "diagnostic",
         })
         state["boot_count"] = int(boot_count)
+
+    for s, value in _diag_sensors(sample or {}, diag or {}):
+        sensors.append(s)
+        state[s["key"]] = value
 
     messages = []
     for s in sensors:
@@ -129,8 +179,7 @@ class TimeWindowStore:
         self.lock = threading.Lock()
         self._load()
 
-    def add(self, temp, humidity, pressure, timestamp=None, node=None, logs=None,
-             batt_v=None, batt_pct=None):
+    def add(self, temp, humidity, pressure, timestamp=None, node=None, logs=None, **optional):
         timestamp = parse_timestamp(timestamp)
 
         entry = {
@@ -138,9 +187,10 @@ class TimeWindowStore:
             "h": float(humidity),
             "p": float(pressure),
             "ts": timestamp,
-            "batt_v": float(batt_v) if batt_v is not None else None,
-            "batt_pct": float(batt_pct) if batt_pct is not None else None,
         }
+        for key in OPTIONAL_FIELDS:
+            value = optional.get(key)
+            entry[key] = float(value) if value is not None else None
 
         with self.lock:
             if node is not None:
@@ -155,17 +205,17 @@ class TimeWindowStore:
             self._cleanup(timestamp)
             self._save()
 
+    @staticmethod
+    def _entry_out(d):
+        out = {"t": d["t"], "h": d["h"], "p": d["p"], "ts": d["ts"].isoformat()}
+        for key in OPTIONAL_FIELDS:
+            out[key] = d.get(key)
+        return out
+
     def get_all(self):
         with self.lock:
             return [
-                {
-                    "t": d["t"],
-                    "h": d["h"],
-                    "p": d["p"],
-                    "ts": d["ts"].isoformat(),
-                    "batt_v": d.get("batt_v"),
-                    "batt_pct": d.get("batt_pct"),
-                }
+                self._entry_out(d)
                 for d in self.data
             ]
 
@@ -188,14 +238,7 @@ class TimeWindowStore:
             "node": self.node,
             "logs": list(self.logs),
             "data": [
-                {
-                    "t": d["t"],
-                    "h": d["h"],
-                    "p": d["p"],
-                    "ts": d["ts"].isoformat(),
-                    "batt_v": d.get("batt_v"),
-                    "batt_pct": d.get("batt_pct"),
-                }
+                self._entry_out(d)
                 for d in self.data
             ],
         }
@@ -213,8 +256,7 @@ class TimeWindowStore:
                 "h": float(d["h"]),
                 "p": float(d["p"]),
                 "ts": parse_timestamp(d["ts"]),
-                "batt_v": _optional_float(d.get("batt_v")),
-                "batt_pct": _optional_float(d.get("batt_pct")),
+                **{key: _optional_float(d.get(key)) for key in OPTIONAL_FIELDS},
             }
             for d in obj.get("data", [])
         )
@@ -325,6 +367,11 @@ def post_data():
         batt_v = sample.get("batt_v")
         batt_pct = sample.get("batt_pct")
 
+        diag = data.get("diag") or {}
+
+        optional = {k: sample.get(k) for k in OPTIONAL_SAMPLE_FIELDS}
+        optional.update({k: diag.get(k) for k in OPTIONAL_DIAG_FIELDS})
+
         store.add(
             temp=sample["t"],
             humidity=sample["h"],
@@ -332,13 +379,12 @@ def post_data():
             timestamp=sample.get("ts"),
             node=node,
             logs=logs,
-            batt_v=batt_v,
-            batt_pct=batt_pct,
+            **optional,
         )
 
         try:
             _mqtt_publish(node_id, node, sample["t"], sample["h"], sample["p"],
-                          batt_v=batt_v, batt_pct=batt_pct)
+                          batt_v=batt_v, batt_pct=batt_pct, sample=sample, diag=diag)
         except Exception as mqtt_err:
             print(f"MQTT publish failed for {node_id}: {mqtt_err}")
 
