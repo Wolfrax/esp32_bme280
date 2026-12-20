@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "cJSON.h"
@@ -56,8 +57,12 @@ RTC_DATA_ATTR static int32_t wifi_fail_count = 0;   // wake cycles that gave up 
 #define OTA_MAX_ATTEMPTS     3     // per offered image (sha), to protect the battery
 #define OTA_MIN_BATT_PCT     20.0f // skip OTA below this state of charge
 
-RTC_DATA_ATTR static char ota_last_sha[20] = "";
-RTC_DATA_ATTR static int32_t ota_attempts = 0;
+// RTC_NOINIT (not RTC_DATA): must survive the esp_restart() after an OTA, which
+// re-initialises RTC_DATA_ATTR variables. Validated by a magic, garbage after power-on.
+#define OTA_STATE_MAGIC 0x07A5AFE1u
+RTC_NOINIT_ATTR static uint32_t ota_state_magic;
+RTC_NOINIT_ATTR static char ota_last_sha[20];
+RTC_NOINIT_ATTR static int32_t ota_attempts;
 
 static char ota_path[128] = "";
 static char ota_sha[20] = "";
@@ -428,6 +433,19 @@ static void post_sample(void)
 static void maybe_ota(void)
 {
     if (ota_path[0] == '\0') {
+        return;
+    }
+
+    if (ota_state_magic != OTA_STATE_MAGIC) {
+        memset(ota_last_sha, 0, sizeof(ota_last_sha));
+        ota_attempts = 0;
+        ota_state_magic = OTA_STATE_MAGIC;
+    }
+    ota_last_sha[sizeof(ota_last_sha) - 1] = '\0';
+
+    // Never re-install the image we are running (we only know a prefix of our own sha)
+    if (strncasecmp(ota_sha, fw_sha, strlen(fw_sha)) == 0) {
+        add_log("OTA %s skipped: already running", ota_sha);
         return;
     }
 
