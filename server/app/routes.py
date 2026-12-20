@@ -16,6 +16,10 @@ FIRMWARE_DIR = os.path.abspath(os.environ.get("FIRMWARE_DIR", "firmware"))
 MQTT_HOST = os.environ.get("MQTT_HOST", "localhost")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 
+# HA marks a node's entities unavailable when no state arrives for this long
+# (3 missed 10-minute samples), so a dead battery shows up instead of a frozen value.
+MQTT_EXPIRE_AFTER_S = int(os.environ.get("MQTT_EXPIRE_AFTER_S", "1800"))
+
 
 # Optional per-sample numeric fields, stored in the 7-day window when present.
 # batt_*: from the sample; the rest are copied from the payload's "diag" object.
@@ -120,6 +124,8 @@ def _mqtt_publish(node_id, node, temp, humidity, pressure, batt_v=None, batt_pct
             "unique_id": f"{node_id}_{s['metric']}",
             "device": device_info,
         }
+        if MQTT_EXPIRE_AFTER_S > 0:
+            config["expire_after"] = MQTT_EXPIRE_AFTER_S
         if s.get("device_class"):
             config["device_class"] = s["device_class"]
         if s.get("unit"):
