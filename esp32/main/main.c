@@ -40,6 +40,7 @@
 
 RTC_DATA_ATTR static char starttime_str[64] = "UNKNOWN";
 RTC_DATA_ATTR static int boot_count = 0;
+RTC_DATA_ATTR static bool time_synced = false; // reset with RTC_DATA on any non-deep-sleep reset
 
 // Diagnostics carried across deep sleep (reset on power-on): the previous cycle's
 // awake time and HTTP result can only be known after its payload was sent.
@@ -492,30 +493,50 @@ static void maybe_ota(void)
 
 /* ---------------- TIME ---------------- */
 
-static void obtain_time(void)
-{
-    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "pool.ntp.org");
-    esp_sntp_init();
+#define SNTP_TIMEOUT_MS 10000
 
+// Returns true when an SNTP response actually set the clock. The previous version only
+// waited for "year >= 2020", which is already true after any reset that keeps the RTC
+// (USB flash, esp_restart after OTA), so it returned before the first NTP reply and the
+// node kept a drifted clock until the next sync 24 wakes later.
+static bool obtain_time(int *elapsed_ms)
+{
     // Set timezone (Sweden)
     setenv("TZ", "CET-1CEST,M3.5.0/2,M10.5.0/3", 1);
     tzset();
 
-    time_t now = 0;
-    struct tm timeinfo = { 0 };
-
-    while (timeinfo.tm_year < (2020 - 1900)) {
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        time(&now);
-        localtime_r(&now, &timeinfo);
+    if (esp_sntp_enabled()) {
+        esp_sntp_stop();
     }
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    sntp_set_sync_mode(SNTP_SYNC_MODE_IMMED);   // step the clock, no slow adjtime slew
+    sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+    esp_sntp_init();
 
-    if (strcmp(starttime_str, "UNKNOWN") == 0) {
-        // Only set starttime_str on the first boot after flashing, not on every deep sleep wakeup
+    int waited = 0;
+    bool synced = false;
+    while (waited < SNTP_TIMEOUT_MS) {
+        if (esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+            synced = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+        waited += 100;
+    }
+    esp_sntp_stop();
+    *elapsed_ms = waited;
+
+    time_t now;
+    struct tm timeinfo;
+    time(&now);
+    localtime_r(&now, &timeinfo);
+
+    if (synced && strcmp(starttime_str, "UNKNOWN") == 0) {
+        // Only set starttime_str on the first synced boot after power-on, not on every wakeup
         strftime(starttime_str, sizeof(starttime_str), "%Y-%m-%d %H:%M:%S", &timeinfo);
     }
-    
+    return synced;
 }
 
 /* ---------------- MAIN ---------------- */
@@ -565,11 +586,16 @@ void app_main(void)
         go_to_deep_sleep();
     }
 
-    if ((boot_count % 24) == 1) {
-        // Only obtain time from NTP every 24 boots to save time and power, since we only need an approximate time for the timestamp.
-        // For 1 minute sampling interval, use: if ((boot_count % 60) == 1). 
-        obtain_time();
-        add_log("System time obtained: %s", starttime_str);
+    // NTP on the first boot after any non-deep-sleep reset, then every 24 wakes (~4 h).
+    // Retried on the next wake if it times out, instead of waiting another 24 boots.
+    if ((boot_count % 24) == 1 || !time_synced) {
+        int ntp_ms = 0;
+        time_synced = obtain_time(&ntp_ms);
+        if (time_synced) {
+            add_log("NTP synced in %d ms", ntp_ms);
+        } else {
+            add_log("NTP timeout after %d ms", ntp_ms);
+        }
     }
   
     add_log("%s ready (boot: %d, %s) wifi %dms rssi %d ch %d",
