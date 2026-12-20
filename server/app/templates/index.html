@@ -395,7 +395,7 @@
   const nodeId = getNodeIdFromUrl();
 
   const NODES = {
-    "esp32-7619F0_Viltstigen": "Viltstigen Orangeri",
+    "esp32-7619F0_Viltstigen": "Viltstigen Orangerie",
     "esp32-761870_Gu_": "Guö",
     "esp32-7BF158_Viltstigen_Outdoor": "Viltstigen Outdoor"
   };
@@ -523,7 +523,8 @@
     document.getElementById("sampleInterval").textContent =
       `${(sampleIntervalUs / 1000 / 1000).toFixed(0)} sec`;
 
-    const title = json.location || json.name || "ESP Data Dashboard";
+    // Display name from NODES (LOCATION_STR is part of the node id and can't be renamed)
+    const title = NODES[nodeId] || json.location || json.name || "ESP Data Dashboard";
     document.title = title;
     document.getElementById("mainTitle").textContent = title;
   }
